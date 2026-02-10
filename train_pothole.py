@@ -18,7 +18,14 @@ import torch.optim as opt
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 from torch.optim.lr_scheduler import CosineAnnealingLR, LambdaLR
-from torch.cuda.amp import autocast, GradScaler
+# Updated autocast/GradScaler import for newer PyTorch versions
+try:
+    from torch.amp.autocast_mode import autocast
+    from torch.amp.grad_scaler import GradScaler
+    USE_NEW_AMP = True
+except ImportError:
+    from torch.cuda.amp import autocast, GradScaler
+    USE_NEW_AMP = False
 from PIL import Image
 from torchvision import transforms
 import torchvision.transforms.functional as TF
@@ -27,6 +34,22 @@ from sklearn.model_selection import train_test_split
 from tqdm import tqdm
 
 from SAM3UNet import SAM3UNet
+
+
+def get_autocast_context():
+    """Get the appropriate autocast context based on PyTorch version."""
+    if USE_NEW_AMP:
+        return autocast(device_type='cuda')
+    else:
+        return autocast()
+
+
+def get_grad_scaler():
+    """Get the appropriate GradScaler based on PyTorch version."""
+    if USE_NEW_AMP:
+        return GradScaler(device='cuda')
+    else:
+        return GradScaler()
 
 
 parser = argparse.ArgumentParser("SAM3-UNet Pothole Training")
@@ -58,6 +81,10 @@ parser.add_argument("--use_amp", action="store_true", default=True,
                     help="use automatic mixed precision training")
 parser.add_argument("--threshold", type=float, default=0.5,
                     help="threshold for dice coefficient calculation")
+parser.add_argument("--loss_type", type=str, default="combined", choices=["dice", "bce", "combined"],
+                    help="loss function: dice, bce, or combined (recommended)")
+parser.add_argument("--grad_clip", type=float, default=1.0,
+                    help="gradient clipping max norm (0 to disable)")
 args = parser.parse_args()
 
 
@@ -238,6 +265,42 @@ def dice_loss(pred, target, smooth=1e-6):
     return (1 - dice).mean()
 
 
+def bce_loss(pred, target):
+    """
+    Binary Cross Entropy Loss with logits.
+    Helps with gradient flow especially in early training.
+    """
+    return F.binary_cross_entropy_with_logits(pred, target)
+
+
+def combined_loss(pred, target, dice_weight=0.5, bce_weight=0.5, smooth=1e-6):
+    """
+    Combined Dice + BCE Loss.
+    Often performs better than Dice alone as BCE provides better gradients.
+    
+    Args:
+        pred: Model predictions (logits)
+        target: Ground truth masks
+        dice_weight: Weight for Dice loss component
+        bce_weight: Weight for BCE loss component
+    """
+    d_loss = dice_loss(pred, target, smooth)
+    b_loss = bce_loss(pred, target)
+    return dice_weight * d_loss + bce_weight * b_loss
+
+
+def get_loss_function(loss_type):
+    """Get loss function based on type string."""
+    if loss_type == "dice":
+        return dice_loss
+    elif loss_type == "bce":
+        return bce_loss
+    elif loss_type == "combined":
+        return combined_loss
+    else:
+        raise ValueError(f"Unknown loss type: {loss_type}")
+
+
 def dice_coefficient(pred, target, threshold=0.5, smooth=1e-6):
     """
     Calculate Dice Coefficient (competition metric) - for evaluation
@@ -394,7 +457,7 @@ def load_dataset_paths(data_root):
 
 # ==================== Validation ====================
 
-def validate(model, val_loader, device, use_amp=True, threshold=0.5):
+def validate(model, val_loader, device, criterion, use_amp=True, threshold=0.5):
     """
     Validate model and compute Dice coefficient
     """
@@ -409,12 +472,12 @@ def validate(model, val_loader, device, use_amp=True, threshold=0.5):
             masks = batch['label'].to(device)
             
             if use_amp:
-                with autocast():
+                with get_autocast_context():
                     preds = model(images)
-                    loss = dice_loss(preds, masks)
+                    loss = criterion(preds, masks)
             else:
                 preds = model(images)
-                loss = dice_loss(preds, masks)
+                loss = criterion(preds, masks)
             
             dice = dice_coefficient(preds, masks, threshold=threshold)
             
@@ -447,6 +510,8 @@ def main(args):
     print(f"  Warmup Epochs: {args.warmup_epochs}")
     print(f"  Early Stopping Patience: {args.early_stopping_patience}")
     print(f"  Mixed Precision (AMP): {args.use_amp}")
+    print(f"  Loss Function: {args.loss_type}")
+    print(f"  Gradient Clipping: {args.grad_clip if args.grad_clip > 0 else 'Disabled'}")
     print("=" * 60)
     
     # Load dataset paths
@@ -515,7 +580,11 @@ def main(args):
     )
     
     # Mixed precision scaler
-    scaler = GradScaler() if args.use_amp else None
+    scaler = get_grad_scaler() if args.use_amp else None
+    
+    # Loss function
+    criterion = get_loss_function(args.loss_type)
+    print(f"\nUsing loss function: {args.loss_type}")
     
     # Early stopping
     early_stopping = EarlyStopping(patience=args.early_stopping_patience)
@@ -547,17 +616,24 @@ def main(args):
             
             # Mixed precision training
             if args.use_amp:
-                with autocast():
+                with get_autocast_context():
                     preds = model(images)
-                    loss = dice_loss(preds, masks)
+                    loss = criterion(preds, masks)
                 
                 scaler.scale(loss).backward()
+                # Gradient clipping
+                if args.grad_clip > 0:
+                    scaler.unscale_(optimizer)
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
                 scaler.step(optimizer)
                 scaler.update()
             else:
                 preds = model(images)
-                loss = dice_loss(preds, masks)
+                loss = criterion(preds, masks)
                 loss.backward()
+                # Gradient clipping
+                if args.grad_clip > 0:
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
                 optimizer.step()
             
             # Compute training dice
@@ -581,7 +657,7 @@ def main(args):
         avg_train_dice = epoch_dice / num_batches
         
         # Validation
-        val_loss, val_dice = validate(model, val_loader, device, args.use_amp, args.threshold)
+        val_loss, val_dice = validate(model, val_loader, device, criterion, args.use_amp, args.threshold)
         
         # Record history
         current_lr = optimizer.param_groups[0]['lr']

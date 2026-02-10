@@ -11,12 +11,27 @@ import argparse
 import numpy as np
 import torch
 import torch.nn.functional as F
+# Updated autocast import for newer PyTorch versions
+try:
+    from torch.amp.autocast_mode import autocast
+    USE_NEW_AMP = True
+except ImportError:
+    from torch.cuda.amp import autocast
+    USE_NEW_AMP = False
 from PIL import Image
 from torchvision import transforms
 from tqdm import tqdm
 import csv
 
 from SAM3UNet import SAM3UNet
+
+
+def get_autocast_context():
+    """Get the appropriate autocast context based on PyTorch version."""
+    if USE_NEW_AMP:
+        return autocast(device_type='cuda')
+    else:
+        return autocast()
 
 
 parser = argparse.ArgumentParser("SAM3-UNet Pothole Evaluation")
@@ -103,7 +118,7 @@ class TestTimeAugmentation:
     
     def _predict(self, image_tensor):
         if self.use_amp:
-            with torch.cuda.amp.autocast():
+            with get_autocast_context():
                 return self.model(image_tensor)
         return self.model(image_tensor)
     
@@ -194,7 +209,7 @@ def main(args):
     
     # Load model
     print(f"\nLoading model from: {args.checkpoint}")
-    model = SAM3UNet(img_size=args.img_size).to(device)
+    model = SAM3UNet(checkpoint_path=None, img_size=args.img_size).to(device)
     model.load_state_dict(torch.load(args.checkpoint, map_location=device), strict=True)
     model.eval()
     
