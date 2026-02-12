@@ -141,7 +141,10 @@ def gs_jbu_aniso_noparent(
 
     guide_lr = F.interpolate(guide32, size=(Hl, Wl), mode='bilinear', align_corners=False)  # [1,3,Hl,Wl]
 
-    autocast_ctx = torch.cuda.amp.autocast(enabled=use_autocast, dtype=torch.float16)
+    try:
+        autocast_ctx = torch.amp.autocast('cuda', enabled=use_autocast, dtype=torch.float16)
+    except TypeError:
+        autocast_ctx = torch.cuda.amp.autocast(enabled=use_autocast, dtype=torch.float16)
 
     with autocast_ctx:
         for n0 in range(0, K, Nn_chunk):

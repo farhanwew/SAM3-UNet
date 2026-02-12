@@ -187,6 +187,7 @@ def main(args):
     model = SAM3UNet(checkpoint_path=None, img_size=args.img_size).to(device)
     model.load_state_dict(torch.load(args.checkpoint, map_location=device), strict=True)
     model.eval()
+    model.upa_enabled = True  # Enable UPA for sharp edges during inference
     
     # Load test data
     print("\nLoading test data...")

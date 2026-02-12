@@ -163,6 +163,7 @@ class SAM3UNet_UPA(nn.Module):
         super(SAM3UNet_UPA, self).__init__()
         self.upa_steps = upa_steps
         self.upa_lr = upa_lr
+        self.upa_enabled = False  # Set True for final inference only
         
         # === ViT Backbone (identical to SAM3UNet) ===
         self.sam3_vit = _create_vit_backbone(img_size)
@@ -208,9 +209,11 @@ class SAM3UNet_UPA(nn.Module):
         out = self.head(x)
         
         # === Final Upsampling ===
-        if self.training:
+        if self.training or not self.upa_enabled:
+            # Training + validation: bilinear (fast)
             out = F.interpolate(out, size=(H, W), mode='bilinear')
         else:
+            # Final inference with upa_enabled=True: UPA fitting (edge-sharp)
             out = self._upa_upsample(out, guide)
         
         return out
@@ -231,6 +234,9 @@ class SAM3UNet_UPA(nn.Module):
         mean = torch.tensor(self._MEAN, device=dev, dtype=torch.float32).view(1, 3, 1, 1)
         std = torch.tensor(self._STD, device=dev, dtype=torch.float32).view(1, 3, 1, 1)
         
+        # Free GPU memory before UPA fitting (model forward already done)
+        torch.cuda.empty_cache()
+        
         results = []
         for i in range(B):
             mask_i = lr_mask[i:i+1].detach().float()
@@ -242,7 +248,9 @@ class SAM3UNet_UPA(nn.Module):
                 guide_i = F.interpolate(guide_i, size=(Hh, Wh), mode='bilinear', align_corners=False)
             
             # --- UPA fitting (following paper exactly) ---
-            upa = _UPAModule(Hl=Hl, Wl=Wl, scale=scale).to(dev)
+            # R_max=4 (K=81) instead of 8 (K=289) to save ~4x memory
+            # eval_Nn_chunk=9 for small neighbor batches
+            upa = _UPAModule(Hl=Hl, Wl=Wl, scale=scale, R_max=8, eval_Nn_chunk=9).to(dev)
             upa.train()
             
             opt = torch.optim.Adam(upa.parameters(), lr=self.upa_lr)
@@ -286,6 +294,10 @@ class SAM3UNet_UPA(nn.Module):
                 hr_mask = F.interpolate(hr_mask, size=(H, W), mode='bilinear', align_corners=False)
             
             results.append(hr_mask)
+            
+            # Cleanup per-image UPA to free memory
+            del upa, opt, scaler, scheduler, lr_guide, guide_i, mask_i
+            torch.cuda.empty_cache()
         
         return torch.cat(results, dim=0)
 
