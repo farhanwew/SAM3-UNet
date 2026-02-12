@@ -115,7 +115,10 @@ def gs_jbu_aniso_noparent(
 
     guide_lr = F.interpolate(guide32, size=(Hl, Wl), mode='bilinear', align_corners=False)  # [B,3,Hl,Wl]
     
-    autocast_ctx = torch.cuda.amp.autocast(enabled=use_autocast, dtype=torch.float16)
+    try:
+        autocast_ctx = torch.amp.autocast('cuda', enabled=use_autocast, dtype=torch.float16)
+    except TypeError:
+        autocast_ctx = torch.cuda.amp.autocast(enabled=use_autocast, dtype=torch.float16)
 
     with autocast_ctx:
         for n0 in range(0, K, Nn_chunk):
@@ -207,7 +210,8 @@ class LearnablePixelwiseAnisoJBU(nn.Module):
         alpha_dyn: float = 2.0,
         center_mode: str = "nearest",
         eval_C_chunk: int = 128,   
-        eval_Nn_chunk: int = 49,   
+        eval_Nn_chunk: int = 49,
+        train_Nn_chunk: int = 9,
         use_autocast: bool = True,
     ):
         super().__init__()
@@ -218,6 +222,7 @@ class LearnablePixelwiseAnisoJBU(nn.Module):
         self.eval_C_chunk = int(eval_C_chunk)
         self.eval_Nn_chunk = int(eval_Nn_chunk)
         self.use_autocast = bool(use_autocast)
+        self.train_Nn_chunk = int(train_Nn_chunk)
 
         self.sx_raw = nn.Parameter(torch.full((1, 1, Hl, Wl), float(np.log(init_sigma)),   dtype=torch.float32))
         self.sy_raw = nn.Parameter(torch.full((1, 1, Hl, Wl), float(np.log(init_sigma)),   dtype=torch.float32))
@@ -236,11 +241,20 @@ class LearnablePixelwiseAnisoJBU(nn.Module):
         theta_map   = _tanh_bound_pi(self.th_raw).expand(B, -1, -1, -1)
         sigma_r_map = torch.exp(self.sr_raw).expand(B, -1, -1, -1)
 
+        C = int(feat_lr.shape[1])
+        K = int((2 * self.R_max + 1) * (2 * self.R_max + 1))
+        if self.training:
+            C_chunk = C
+            Nn_chunk = min(self.train_Nn_chunk, K)
+        else:
+            C_chunk = min(self.eval_C_chunk, C)
+            Nn_chunk = min(self.eval_Nn_chunk, K)
+
         return gs_jbu_aniso_noparent(
             feat_lr, guide_hr, self.scale,
             sigma_x_map, sigma_y_map, theta_map, sigma_r_map,
             R_max=self.R_max, alpha_dyn=self.alpha_dyn,
-            C_chunk=self.eval_C_chunk, Nn_chunk=self.eval_Nn_chunk,
+            C_chunk=C_chunk, Nn_chunk=Nn_chunk,
             center_mode=self.center_mode,
             use_autocast=self.use_autocast,
         )

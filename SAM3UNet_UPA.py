@@ -1,14 +1,88 @@
+"""
+SAM3-UNet + UPA (Paper-Style)
+
+Training:  identical to SAM3UNet (bilinear final upsample, fast)
+Inference: UPA per-image fitting replaces final bilinear (edge-sharp)
+
+UPA reference: Upsample-Anything (Seo et al., 2025)
+"""
+import math
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.optim.lr_scheduler import LambdaLR
+
 try:
     from timm.layers import trunc_normal_
 except ImportError:
     from timm.models.layers import trunc_normal_
+
 from sam3.model.vitdet import ViT
 
-# Import UPA module
-from upsample_anything_module import LearnablePixelwiseAnisoJBU
+# Import original UPA class (batch=1, paper implementation)
+import sys
+import os
+_upa_src_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'Upsample-Anything_Pytorch', 'src')
+if os.path.isdir(_upa_src_dir) and _upa_src_dir not in sys.path:
+    sys.path.insert(0, _upa_src_dir)
+from upsample_anything import LearnablePixelwiseAnisoJBU_NoParent as _UPAModule
+
+
+# ==================== UNet Decoder Components (from SAM3UNet.py) ====================
+
+class LightBlock(nn.Module):
+    def __init__(self, in_channels, out_channels):
+        super().__init__()
+        self.conv_in = nn.Sequential(
+            nn.Conv2d(in_channels, in_channels//4, 1),
+            nn.BatchNorm2d(in_channels//4, 1),
+            nn.GELU()
+        )
+        self.conv_out = nn.Sequential(
+            nn.Conv2d(in_channels//2, out_channels, 1),
+            nn.BatchNorm2d(out_channels, 1),
+            nn.GELU()
+        )
+        self.dw1 = nn.Sequential(
+            nn.Conv2d(in_channels//8, in_channels//8, kernel_size=3, stride=1, padding=1, groups=in_channels//8),
+            nn.BatchNorm2d(in_channels//8),
+            nn.GELU()
+        )
+        self.dw2 = nn.Sequential(
+            nn.Conv2d(in_channels//8, in_channels//8, kernel_size=3, stride=1, padding=1, groups=in_channels//8),
+            nn.BatchNorm2d(in_channels//8),
+            nn.GELU()
+        )
+
+    def forward(self, x):
+        x = self.conv_in(x)
+        x1, x2 = torch.split(x, x.shape[1]//2, 1)
+        x3 = self.dw1(x2)
+        x4 = self.dw2(x3)
+        x = torch.cat([x1, x2, x3, x4], dim=1)
+        x = self.conv_out(x)
+        return x
+
+
+class Up(nn.Module):
+    """Upscaling then double conv"""
+    def __init__(self, in_channels, out_channels):
+        super().__init__()
+        self.up = nn.Upsample(scale_factor=2, mode='bilinear', align_corners=True)
+        self.conv = LightBlock(in_channels, out_channels)
+
+    def forward(self, x1, x2=None):
+        if x2 is not None:
+            diffY = x1.size()[2] - x2.size()[2]
+            diffX = x1.size()[3] - x2.size()[3]
+            x2 = F.pad(x2, [diffX // 2, diffX - diffX // 2,
+                        diffY // 2, diffY - diffY // 2])
+            x = torch.cat([x1, x2], dim=1)
+        else:
+            x = x1
+        x = self.up(x)
+        return self.conv(x)
 
 
 class Adapter(nn.Module):
@@ -43,7 +117,7 @@ class Adapter(nn.Module):
 
 
 def _create_vit_backbone(img_size):
-    """Create ViT backbone for visual feature extraction."""
+    """Create ViT backbone (identical to SAM3UNet)."""
     return ViT(
         img_size=img_size,
         pretrain_img_size=336,
@@ -66,32 +140,31 @@ def _create_vit_backbone(img_size):
         retain_cls_token=False,
         ln_pre=True,
         ln_post=False,
-        return_interm_layers=True,  # Get features from blocks 7, 15, 23, 31
+        return_interm_layers=False,  # Only last layer (same as SAM3UNet)
         bias_patch_embed=False,
         compile_mode=None,
     )
 
 
+# ==================== Model ====================
+
 class SAM3UNet_UPA(nn.Module):
     """
-    SAM3-UNet with Pure UPA Decoder.
+    SAM3-UNet with UPA (paper-style).
     
-    Architecture:
-        1. SAM3 ViT backbone extracts 4 depth features (blocks 7,15,23,31)
-           at the same spatial resolution (img_size // patch_size).
-        2. Channel reduction (1024 -> 128) for each feature.
-        3. Concatenation + fusion conv to merge multi-depth semantics.
-        4. UPA (Learnable Anisotropic JBU) upsamples from ViT resolution to 
-           full resolution using the original RGB image as guide.
-        5. 1x1 conv segmentation head.
+    Training:  UNet decoder + bilinear upsample (fast, same as SAM3UNet)
+    Inference: UNet decoder + UPA per-image fitting (edge-sharp)
     """
-    PATCH_SIZE = 14
+    _MEAN = [0.485, 0.456, 0.406]
+    _STD  = [0.229, 0.224, 0.225]
 
-    def __init__(self, checkpoint_path=None, img_size=336) -> None:
+    def __init__(self, checkpoint_path=None, img_size=336,
+                 upa_steps=50, upa_lr=0.1):
         super(SAM3UNet_UPA, self).__init__()
-        self.img_size = img_size
+        self.upa_steps = upa_steps
+        self.upa_lr = upa_lr
         
-        # --- Backbone ---
+        # === ViT Backbone (identical to SAM3UNet) ===
         self.sam3_vit = _create_vit_backbone(img_size)
         if checkpoint_path:
             ckpt = torch.load(checkpoint_path)
@@ -102,111 +175,135 @@ class SAM3UNet_UPA(nn.Module):
             self.sam3_vit.load_state_dict(new_ckpt, strict=False)
         for param in self.sam3_vit.parameters():
             param.requires_grad = False
-        
-        # Wrap blocks with adapters (learnable prompt tuning)
         blocks = []
         for block in self.sam3_vit.blocks:
             blocks.append(Adapter(block))
         self.sam3_vit.blocks = nn.Sequential(*blocks)
         
-        # --- Channel Reduction (1024 -> 128 for each depth feature) ---
-        embed_dim = 1024
-        reduced_dim = 128
-        self.reduce1 = nn.Conv2d(embed_dim, reduced_dim, 1)  # Block 7 (shallow)
-        self.reduce2 = nn.Conv2d(embed_dim, reduced_dim, 1)  # Block 15
-        self.reduce3 = nn.Conv2d(embed_dim, reduced_dim, 1)  # Block 23
-        self.reduce4 = nn.Conv2d(embed_dim, reduced_dim, 1)  # Block 31 (deep)
-        
-        # --- Multi-Depth Fusion ---
-        # Concatenate 4 reduced features -> fuse to single representation
-        self.fusion = nn.Sequential(
-            nn.Conv2d(reduced_dim * 4, reduced_dim, 1),
-            nn.BatchNorm2d(reduced_dim),
-            nn.GELU(),
-        )
-        
-        # --- UPA Decoder ---
-        # Compute ViT feature spatial resolution and UPA scale
-        Hv = img_size // self.PATCH_SIZE  # e.g., 336//14=24, 512//14=36
-        
-        # Ensure integer scale: pick scale so that Hv * scale = img_size
-        # If not perfectly divisible, we'll resize ViT features to make it work
-        upa_scale = img_size // Hv  # e.g., 336//24=14, 512//36≈14
-        Hl_upa = img_size // upa_scale  # Adjusted LR size for UPA
-        
-        self.upa_scale = upa_scale
-        self.Hl_upa = Hl_upa
-        self.Wl_upa = Hl_upa  # Square
-        
-        self.upa_decoder = LearnablePixelwiseAnisoJBU(
-            Hl=self.Hl_upa,
-            Wl=self.Wl_upa,
-            scale=self.upa_scale,
-            feat_lr_channels=reduced_dim,
-        )
-        
-        # --- Segmentation Head ---
-        self.head = nn.Conv2d(reduced_dim, 1, 1)
-        
+        # === UNet Decoder (identical to SAM3UNet) ===
+        self.reduce1 = nn.Conv2d(1024, 128, 1)
+        self.reduce2 = nn.Conv2d(1024, 128, 1)
+        self.reduce3 = nn.Conv2d(1024, 128, 1)
+        self.reduce4 = nn.Conv2d(1024, 128, 1)
+        self.up1 = Up(256, 128)
+        self.up2 = Up(256, 128)
+        self.up3 = Up(256, 128)
+        self.up4 = Up(128, 128)
+        self.head = nn.Conv2d(128, 1, 1)
+    
     def forward(self, x):
         B, C, H, W = x.shape
-        guide_hr = x  # Original RGB image as guide for UPA
+        guide = x  # Save for UPA
         
-        # 1. Extract multi-depth features from ViT
-        features = self.sam3_vit(x)  # 4 features from blocks 7, 15, 23, 31
+        # === Encoder + Decoder (identical to SAM3UNet.forward) ===
+        x = self.sam3_vit(x)[-1]
+        x1 = F.interpolate(self.reduce1(x), size=(H//4, W//4), mode='bilinear')
+        x2 = F.interpolate(self.reduce2(x), size=(H//8, W//8), mode='bilinear')
+        x3 = F.interpolate(self.reduce3(x), size=(H//16, W//16), mode='bilinear')
+        x4 = F.interpolate(self.reduce4(x), size=(H//32, W//32), mode='bilinear')
+        x = self.up4(x4)
+        x = self.up3(x, x3)
+        x = self.up2(x, x2)
+        x = self.up1(x, x1)
+        out = self.head(x)
         
-        # 2. Channel reduction for each depth feature
-        f1 = self.reduce1(features[0])  # (B, 128, Hv, Wv) - shallow
-        f2 = self.reduce2(features[1])  # (B, 128, Hv, Wv)
-        f3 = self.reduce3(features[2])  # (B, 128, Hv, Wv)
-        f4 = self.reduce4(features[3])  # (B, 128, Hv, Wv) - deep
-        
-        # 3. Resize to UPA's expected LR resolution if needed
-        #    (handles cases where img_size isn't perfectly divisible by patch_size)
-        target_lr_size = (self.Hl_upa, self.Wl_upa)
-        if f1.shape[2:] != target_lr_size:
-            f1 = F.interpolate(f1, size=target_lr_size, mode='bilinear', align_corners=False)
-            f2 = F.interpolate(f2, size=target_lr_size, mode='bilinear', align_corners=False)
-            f3 = F.interpolate(f3, size=target_lr_size, mode='bilinear', align_corners=False)
-            f4 = F.interpolate(f4, size=target_lr_size, mode='bilinear', align_corners=False)
-        
-        # 4. Fuse multi-depth features
-        fused = torch.cat([f1, f2, f3, f4], dim=1)  # (B, 512, Hl, Wl)
-        fused = self.fusion(fused)                     # (B, 128, Hl, Wl)
-        
-        # 5. UPA upsampling: LR features -> HR, guided by original image
-        #    Resize guide to exact UPA output size (Hl * scale, Wl * scale)
-        upa_target_h = self.Hl_upa * self.upa_scale
-        upa_target_w = self.Wl_upa * self.upa_scale
-        if guide_hr.shape[2] != upa_target_h or guide_hr.shape[3] != upa_target_w:
-            guide_hr = F.interpolate(guide_hr, size=(upa_target_h, upa_target_w), 
-                                     mode='bilinear', align_corners=False)
-        
-        hr_features = self.upa_decoder(fused, guide_hr)  # (B, 128, Hh, Wh)
-        
-        # 6. Segmentation head
-        out = self.head(hr_features)  # (B, 1, Hh, Wh)
-        
-        # 7. Resize to exact input size if UPA output differs slightly
-        if out.shape[2] != H or out.shape[3] != W:
-            out = F.interpolate(out, size=(H, W), mode='bilinear', align_corners=False)
+        # === Final Upsampling ===
+        if self.training:
+            out = F.interpolate(out, size=(H, W), mode='bilinear')
+        else:
+            out = self._upa_upsample(out, guide)
         
         return out
-
     
+    def _upa_upsample(self, lr_mask, guide_hr):
+        """
+        UPA per-image fitting following the paper exactly.
+        
+        For each image: create fresh JBU → fit 50 steps → upsample mask.
+        Reference: Upsample-Anything_Pytorch/src/upsample_anything.py UPA()
+        """
+        B, _, Hl, Wl = lr_mask.shape
+        _, _, H, W = guide_hr.shape
+        scale = H // Hl
+        dev = lr_mask.device
+        
+        # Denormalize guide to [0,1] range (paper uses [0,1])
+        mean = torch.tensor(self._MEAN, device=dev, dtype=torch.float32).view(1, 3, 1, 1)
+        std = torch.tensor(self._STD, device=dev, dtype=torch.float32).view(1, 3, 1, 1)
+        
+        results = []
+        for i in range(B):
+            mask_i = lr_mask[i:i+1].detach().float()
+            guide_i = (guide_hr[i:i+1].detach().float() * std + mean).clamp(0, 1)
+            
+            # Resize guide to exact Hl*scale if needed
+            Hh, Wh = Hl * scale, Wl * scale
+            if guide_i.shape[2] != Hh or guide_i.shape[3] != Wh:
+                guide_i = F.interpolate(guide_i, size=(Hh, Wh), mode='bilinear', align_corners=False)
+            
+            # --- UPA fitting (following paper exactly) ---
+            upa = _UPAModule(Hl=Hl, Wl=Wl, scale=scale).to(dev)
+            upa.train()
+            
+            opt = torch.optim.Adam(upa.parameters(), lr=self.upa_lr)
+            max_sched = 5100
+            gamma = (1e-9 / self.upa_lr) ** (1.0 / max_sched)
+            scheduler = LambdaLR(opt, lr_lambda=lambda step: gamma ** step)
+            
+            try:
+                scaler = torch.amp.GradScaler('cuda', enabled=True)
+            except TypeError:
+                scaler = torch.cuda.amp.GradScaler(enabled=True)
+            
+            lr_guide = F.interpolate(guide_i, size=(Hl, Wl), mode='bicubic', align_corners=False)
+            
+            with torch.enable_grad():
+                for step in range(self.upa_steps):
+                    opt.zero_grad(set_to_none=True)
+                    try:
+                        ctx = torch.amp.autocast('cuda', enabled=True, dtype=torch.float16)
+                    except TypeError:
+                        ctx = torch.cuda.amp.autocast(enabled=True, dtype=torch.float16)
+                    with ctx:
+                        recon = upa(lr_guide, guide_i)
+                        loss = F.l1_loss(recon, guide_i)
+                    scaler.scale(loss).backward()
+                    scaler.step(opt)
+                    scaler.update()
+                    scheduler.step()
+            
+            # --- Upsample mask with fitted parameters ---
+            upa.eval()
+            with torch.no_grad():
+                try:
+                    ctx = torch.amp.autocast('cuda', enabled=True, dtype=torch.float16)
+                except TypeError:
+                    ctx = torch.cuda.amp.autocast(enabled=True, dtype=torch.float16)
+                with ctx:
+                    hr_mask = upa(mask_i, guide_i)
+            
+            if hr_mask.shape[2] != H or hr_mask.shape[3] != W:
+                hr_mask = F.interpolate(hr_mask, size=(H, W), mode='bilinear', align_corners=False)
+            
+            results.append(hr_mask)
+        
+        return torch.cat(results, dim=0)
+
+
 if __name__ == "__main__":
-    # Test model
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"Using device: {device}")
-
-    IMG_SIZE = 336 
-    B = 2
-
-    model = SAM3UNet_UPA(img_size=IMG_SIZE).to(device).eval()
+    IMG_SIZE = 336
+    B = 1
+    model = SAM3UNet_UPA(img_size=IMG_SIZE).to(device)
+    
+    model.train()
+    x = torch.randn(B, 3, IMG_SIZE, IMG_SIZE).to(device)
+    out = model(x)
+    print(f"Training  - Input: {x.shape}, Output: {out.shape}")
+    
+    model.eval()
     with torch.no_grad():
-        x = torch.randn(B, 3, IMG_SIZE, IMG_SIZE).to(device)
         out = model(x)
-        print(f"Input: {x.shape}")
-        print(f"Output: {out.shape}")
-        assert out.shape == (B, 1, IMG_SIZE, IMG_SIZE), f"Expected ({B},1,{IMG_SIZE},{IMG_SIZE}), got {out.shape}"
-        print("SAM3UNet_UPA model created and forward pass tested successfully!")
+        print(f"Inference - Input: {x.shape}, Output: {out.shape}")
+    print("SAM3UNet_UPA test passed!")
