@@ -29,7 +29,7 @@ from PIL import Image
 from torchvision import transforms
 import torchvision.transforms.functional as TF
 from torchvision.transforms import InterpolationMode
-from sklearn.model.selection import train_test_split
+from sklearn.model_selection import train_test_split
 from tqdm import tqdm
 
 # IMPORTANT: Importing the UPA version of SAM3UNet

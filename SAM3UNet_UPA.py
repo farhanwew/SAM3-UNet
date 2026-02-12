@@ -1,7 +1,10 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from timm.models.layers import trunc_normal_   
+try:
+    from timm.layers import trunc_normal_
+except ImportError:
+    from timm.models.layers import trunc_normal_
 from sam3.model.vitdet import ViT
 
 # Import UPA module
@@ -63,16 +66,32 @@ def _create_vit_backbone(img_size):
         retain_cls_token=False,
         ln_pre=True,
         ln_post=False,
-        return_interm_layers=True,  # Enable multi-scale features from blocks 7, 15, 23, 31
+        return_interm_layers=True,  # Get features from blocks 7, 15, 23, 31
         bias_patch_embed=False,
         compile_mode=None,
     )
 
 
 class SAM3UNet_UPA(nn.Module):
+    """
+    SAM3-UNet with Pure UPA Decoder.
+    
+    Architecture:
+        1. SAM3 ViT backbone extracts 4 depth features (blocks 7,15,23,31)
+           at the same spatial resolution (img_size // patch_size).
+        2. Channel reduction (1024 -> 128) for each feature.
+        3. Concatenation + fusion conv to merge multi-depth semantics.
+        4. UPA (Learnable Anisotropic JBU) upsamples from ViT resolution to 
+           full resolution using the original RGB image as guide.
+        5. 1x1 conv segmentation head.
+    """
+    PATCH_SIZE = 14
+
     def __init__(self, checkpoint_path=None, img_size=336) -> None:
         super(SAM3UNet_UPA, self).__init__()
         self.img_size = img_size
+        
+        # --- Backbone ---
         self.sam3_vit = _create_vit_backbone(img_size)
         if checkpoint_path:
             ckpt = torch.load(checkpoint_path)
@@ -83,85 +102,95 @@ class SAM3UNet_UPA(nn.Module):
             self.sam3_vit.load_state_dict(new_ckpt, strict=False)
         for param in self.sam3_vit.parameters():
             param.requires_grad = False
+        
+        # Wrap blocks with adapters (learnable prompt tuning)
         blocks = []
         for block in self.sam3_vit.blocks:
-            blocks.append(
-                Adapter(block)
-            )  
-        self.sam3_vit.blocks = nn.Sequential(
-            *blocks
+            blocks.append(Adapter(block))
+        self.sam3_vit.blocks = nn.Sequential(*blocks)
+        
+        # --- Channel Reduction (1024 -> 128 for each depth feature) ---
+        embed_dim = 1024
+        reduced_dim = 128
+        self.reduce1 = nn.Conv2d(embed_dim, reduced_dim, 1)  # Block 7 (shallow)
+        self.reduce2 = nn.Conv2d(embed_dim, reduced_dim, 1)  # Block 15
+        self.reduce3 = nn.Conv2d(embed_dim, reduced_dim, 1)  # Block 23
+        self.reduce4 = nn.Conv2d(embed_dim, reduced_dim, 1)  # Block 31 (deep)
+        
+        # --- Multi-Depth Fusion ---
+        # Concatenate 4 reduced features -> fuse to single representation
+        self.fusion = nn.Sequential(
+            nn.Conv2d(reduced_dim * 4, reduced_dim, 1),
+            nn.BatchNorm2d(reduced_dim),
+            nn.GELU(),
         )
         
-        # Reduksi saluran untuk fitur-fitur dari SAM3 ViT
-        # Features come from blocks (7, 15, 23, 31) -> resolutions (1/4, 1/8, 1/16, 1/32)
-        # Assuming embed_dim=1024 for all features
-        self.reduce1 = nn.Conv2d(1024, 128, 1) # Feature from block 7 (H/4, W/4)
-        self.reduce2 = nn.Conv2d(1024, 128, 1) # Feature from block 15 (H/8, W/8)
-        self.reduce3 = nn.Conv2d(1024, 128, 1) # Feature from block 23 (H/16, W/16)
-        self.reduce4 = nn.Conv2d(1024, 128, 1) # Feature from block 31 (H/32, W/32)
+        # --- UPA Decoder ---
+        # Compute ViT feature spatial resolution and UPA scale
+        Hv = img_size // self.PATCH_SIZE  # e.g., 336//14=24, 512//14=36
         
-        # Define output channels for UPA. We will upsample to 1 channel for segmentation
-        # Or you could upsample to more channels and then pass through a head.
-        upa_output_channels = 128 # Example: output channels from UPA
+        # Ensure integer scale: pick scale so that Hv * scale = img_size
+        # If not perfectly divisible, we'll resize ViT features to make it work
+        upa_scale = img_size // Hv  # e.g., 336//24=14, 512//36≈14
+        Hl_upa = img_size // upa_scale  # Adjusted LR size for UPA
         
-        # UPA Decoder
-        # Kita akan mengambil fitur dari lapisan terdalam (features[3] -> H/32, W/32)
-        # dan upsample langsung ke resolusi input (H, W).
-        # HL, WL adalah dimensi feature map LR yang masuk ke UPA.
-        # Scale adalah faktor upsampling Hh/Hl
-        
-        # Calculate the size of the deepest feature map (from block 31)
-        # Assuming patch_size = 14, and img_size / patch_size gives max possible dim
-        # ViT typically outputs feature maps at 1/14th or 1/16th resolution,
-        # but the global_att_blocks are 7, 15, 23, 31.
-        # The output resolution of ViT for img_size 336 and patch_size 14 is 24x24 (336/14).
-        # The features are returned from different blocks, but their spatial dimensions depend
-        # on how ViT handles patching and output.
-        # Assuming the deepest feature (features[3]) is at 1/32 scale relative to img_size
-        Hl_upa = img_size // 32
-        Wl_upa = img_size // 32
-        
-        # If img_size is not perfectly divisible, these might be off.
-        # Let's derive it more robustly:
-        # The lowest resolution feature after reduce4 is (H/32, W/32)
-        # So Hl and Wl for UPA should correspond to this.
-        # Original model uses `size=(H//32, W//32)` so current_H = H//32.
+        self.upa_scale = upa_scale
+        self.Hl_upa = Hl_upa
+        self.Wl_upa = Hl_upa  # Square
         
         self.upa_decoder = LearnablePixelwiseAnisoJBU(
-            Hl=Hl_upa, # This should be Hl from the selected lr_feature
-            Wl=Wl_upa, # This should be Wl from the selected lr_feature
-            scale=32, # This means upsample from 1/32 to 1. If we upsample from 1/4 to 1, this would be 4.
-            feat_lr_channels=128 # Output channels of self.reduce4
+            Hl=self.Hl_upa,
+            Wl=self.Wl_upa,
+            scale=self.upa_scale,
+            feat_lr_channels=reduced_dim,
         )
         
-        # Final segmentation head
-        # If UPA outputs 128 channels, we need a conv layer to reduce to 1
-        self.head = nn.Conv2d(upa_output_channels, 1, 1)
+        # --- Segmentation Head ---
+        self.head = nn.Conv2d(reduced_dim, 1, 1)
         
     def forward(self, x):
         B, C, H, W = x.shape
-        # Input image x (RGB) will also serve as guide_hr for UPA
-        guide_hr = x 
-
-        # Get multi-scale features from ViT blocks 7, 15, 23, 31
-        # features: [feat_7 (H/4), feat_15 (H/8), feat_23 (H/16), feat_31 (H/32)]
-        features = self.sam3_vit(x)  
+        guide_hr = x  # Original RGB image as guide for UPA
         
-        # Project features to desired channel dimension (e.g., 128)
-        # These features are at different resolutions.
-        # x1 = self.reduce1(features[0]) # (B, 128, H/4, W/4)
-        # x2 = self.reduce2(features[1]) # (B, 128, H/8, W/8)
-        # x3 = self.reduce3(features[2]) # (B, 128, H/16, W/16)
-        x4 = self.reduce4(features[3]) # (B, 128, H/32, W/32)
-
-        # Using the deepest feature x4 as lr_feature for UPA
-        # UPA will upsample x4 from H/32xW/32 to HxW
-        hr_feature_map = self.upa_decoder(x4, guide_hr) # Output: (B, 128, H, W)
+        # 1. Extract multi-depth features from ViT
+        features = self.sam3_vit(x)  # 4 features from blocks 7, 15, 23, 31
         
-        # Final segmentation head
-        out = self.head(hr_feature_map) # Output: (B, 1, H, W)
+        # 2. Channel reduction for each depth feature
+        f1 = self.reduce1(features[0])  # (B, 128, Hv, Wv) - shallow
+        f2 = self.reduce2(features[1])  # (B, 128, Hv, Wv)
+        f3 = self.reduce3(features[2])  # (B, 128, Hv, Wv)
+        f4 = self.reduce4(features[3])  # (B, 128, Hv, Wv) - deep
         
-        # No F.interpolate at the end because UPA already upsampled to HxW
+        # 3. Resize to UPA's expected LR resolution if needed
+        #    (handles cases where img_size isn't perfectly divisible by patch_size)
+        target_lr_size = (self.Hl_upa, self.Wl_upa)
+        if f1.shape[2:] != target_lr_size:
+            f1 = F.interpolate(f1, size=target_lr_size, mode='bilinear', align_corners=False)
+            f2 = F.interpolate(f2, size=target_lr_size, mode='bilinear', align_corners=False)
+            f3 = F.interpolate(f3, size=target_lr_size, mode='bilinear', align_corners=False)
+            f4 = F.interpolate(f4, size=target_lr_size, mode='bilinear', align_corners=False)
+        
+        # 4. Fuse multi-depth features
+        fused = torch.cat([f1, f2, f3, f4], dim=1)  # (B, 512, Hl, Wl)
+        fused = self.fusion(fused)                     # (B, 128, Hl, Wl)
+        
+        # 5. UPA upsampling: LR features -> HR, guided by original image
+        #    Resize guide to exact UPA output size (Hl * scale, Wl * scale)
+        upa_target_h = self.Hl_upa * self.upa_scale
+        upa_target_w = self.Wl_upa * self.upa_scale
+        if guide_hr.shape[2] != upa_target_h or guide_hr.shape[3] != upa_target_w:
+            guide_hr = F.interpolate(guide_hr, size=(upa_target_h, upa_target_w), 
+                                     mode='bilinear', align_corners=False)
+        
+        hr_features = self.upa_decoder(fused, guide_hr)  # (B, 128, Hh, Wh)
+        
+        # 6. Segmentation head
+        out = self.head(hr_features)  # (B, 1, Hh, Wh)
+        
+        # 7. Resize to exact input size if UPA output differs slightly
+        if out.shape[2] != H or out.shape[3] != W:
+            out = F.interpolate(out, size=(H, W), mode='bilinear', align_corners=False)
+        
         return out
 
     
@@ -170,9 +199,8 @@ if __name__ == "__main__":
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"Using device: {device}")
 
-    # Example img_size (e.g., 336 or 512 for ViT compatibility)
     IMG_SIZE = 336 
-    B = 2 # Batch size
+    B = 2
 
     model = SAM3UNet_UPA(img_size=IMG_SIZE).to(device).eval()
     with torch.no_grad():
@@ -180,4 +208,5 @@ if __name__ == "__main__":
         out = model(x)
         print(f"Input: {x.shape}")
         print(f"Output: {out.shape}")
+        assert out.shape == (B, 1, IMG_SIZE, IMG_SIZE), f"Expected ({B},1,{IMG_SIZE},{IMG_SIZE}), got {out.shape}"
         print("SAM3UNet_UPA model created and forward pass tested successfully!")
