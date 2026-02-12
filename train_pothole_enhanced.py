@@ -235,10 +235,30 @@ def bce_loss(pred, target):
     return F.binary_cross_entropy_with_logits(pred, target)
 
 
+def focal_loss(pred, target, alpha=0.25, gamma=2.0):
+    """
+    Focal Loss - untuk mengatasi ketidakseimbangan kelas.
+    Args:
+        pred: Model predictions (logits, sebelum sigmoid)
+        target: Ground truth masks
+        alpha: Weighting factor (default 0.25)
+        gamma: Focusing parameter (default 2.0)
+    """
+    BCE_loss = F.binary_cross_entropy_with_logits(pred, target, reduce='none')
+    pt = torch.exp(-BCE_loss)
+    F_loss = alpha * (1-pt)**gamma * BCE_loss
+    return F_loss.mean()
+
+
 def combined_loss(pred, target, dice_weight=0.5, bce_weight=0.5, smooth=1e-6):
     d_loss = dice_loss(pred, target, smooth)
     b_loss = bce_loss(pred, target)
     return dice_weight * d_loss + bce_weight * b_loss
+
+def combined_focal_loss(pred, target, dice_weight=0.5, focal_weight=0.5, smooth=1e-6, alpha=0.25, gamma=2.0):
+    d_loss = dice_loss(pred, target, smooth)
+    f_loss = focal_loss(pred, target, alpha, gamma)
+    return dice_weight * d_loss + focal_weight * f_loss
 
 
 def get_loss_function(loss_type):
@@ -248,6 +268,10 @@ def get_loss_function(loss_type):
         return bce_loss
     elif loss_type == "combined":
         return combined_loss
+    elif loss_type == "focal":
+        return focal_loss
+    elif loss_type == "combined_focal":
+        return combined_focal_loss
     else:
         raise ValueError(f"Unknown loss type: {loss_type}")
 
@@ -402,8 +426,7 @@ def main(args):
         
         scheduler.step()
         val_loss, val_dice = validate(model, val_loader, device, criterion, args.use_amp, args.threshold)
-        print(f"
-Epoch {epoch+1} Summary: Train Loss: {epoch_loss/num_batches:.4f}, Val Dice: {val_dice:.4f}")
+        print(f"Epoch {epoch+1} Summary: Train Loss: {epoch_loss/num_batches:.4f}, Val Dice: {val_dice:.4f}")
         
         if val_dice > best_dice:
             best_dice = val_dice
@@ -411,8 +434,7 @@ Epoch {epoch+1} Summary: Train Loss: {epoch_loss/num_batches:.4f}, Val Dice: {va
             print(f"  [NEW BEST] Val Dice: {val_dice:.4f}")
         
         if early_stopping(val_dice):
-            print(f"
-Early stopping at epoch {epoch+1}")
+            print(f"Early stopping at epoch {epoch+1}")
             break
 
     torch.save(model.state_dict(), os.path.join(args.save_path, 'final_model.pth'))
