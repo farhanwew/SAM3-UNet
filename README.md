@@ -1,4 +1,5 @@
 
+
 ## [SAM3-UNet: Simplified Adaptation of Segment Anything Model 3](https://arxiv.org/)
 
 ## Introduction
@@ -27,7 +28,7 @@ If you want to train your own model, please download the pre-trained sam3.pt acc
 Our pre-trained models and prediction maps can be found at [Google Drive](https://drive.google.com/drive/folders/1J__gz-ZlTnpmDp3yGiohA58K4Ppm2ruQ). Also, you can run `test.sh` to obtain your own predictions.
 
 ## Evaluation
-After obtaining the prediction maps, you can run `eval.sh` to get the quantitative results. For the evaluation of mirror detection, please refer to `eval.py` in [HetNet](https://github.com/Catherine-R-He/HetNet) to obtain the results.
+After obtaining the prediction maps, you can run `eval.sh` to get the quantitative results (please install `pysodmetrics==1.4.3` first). For the evaluation of mirror detection, please refer to `eval.py` in [HetNet](https://github.com/Catherine-R-He/HetNet) to obtain the results.
 
 ## Citation and Star
 Please cite the following paper and star this project if you use this repository in your research. Thank you!
